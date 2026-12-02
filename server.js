@@ -9,7 +9,7 @@ const { Server } = require('socket.io');
 const httpServer = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('ok'); });
 const io = new Server(httpServer, {
   cors: { origin: '*' },
-  pingInterval: 10000, pingTimeout: 10000,   // kopan bağlantı ~20 sn yerine ~10-20 sn içinde anlaşılır
+  pingInterval: 5000, pingTimeout: 5000,   // sekmesi kapanan / interneti kopan oyuncu ~5-10 sn içinde odadan çıkarılır
   transports: ['websocket'],                 // polling → websocket yükseltmesi gecikme/sıçrama yaratır; istemci zaten yalnızca websocket kullanır
   perMessageDeflate: false,                  // küçük paketlerde sıkıştırma gecikme yaratır
   maxHttpBufferSize: 1e5
