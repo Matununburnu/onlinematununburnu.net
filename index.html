@@ -4211,6 +4211,10 @@ function _flushAll() {
 function _scheduleSave() { if (!_saveT) _saveT = setTimeout(_flushAll, 800); }
 function _saveGoldSecure(g) { _goldPending = g; _scheduleSave(); }
 window.addEventListener('pagehide', () => { try { _flushAll(); } catch (e) {} });
+// Sekme / pencere kapanınca (ya da sayfa yenilenince) çok oyunculu odadan hemen çıkılır; sunucunun zaman aşımını beklemez
+function _mpLeaveOnClose() { try { if (typeof MP !== 'undefined' && MP.sock) { MP._want = false; if (MP.sock.connected) MP.sock.emit('leave'); MP.sock.disconnect(); } } catch (e) {} }
+window.addEventListener('pagehide', _mpLeaveOnClose);
+window.addEventListener('beforeunload', _mpLeaveOnClose);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { try { _flushAll(); } catch (e) {} } });
 function _antiCheatScoreCheck(newScore) {
     if (newScore < _lastScore) _suspiciousCount++;
@@ -4332,7 +4336,7 @@ const BAN_VIDEO_ID = 'banVideo';
 const BAN_VIDEO_SCORE = 1000;
 const VIDEO_FIRST_SCORE = 100;   // ilk video
 const VIDEO_STEP = 50;           // her 50 skorda yeni video (100, 150, 200 ...)
-const VIDEO_LAST_SCORE = 1000;   // son video (ban.mp4) bu skorda çıkar; takvim burada biter
+const VIDEO_LAST_SCORE = 1000;   // takvim bu skora kadar sürer
 const _randomVideoEls = ALL_VIDEO_DEFS.map(d => document.getElementById(d.id));
 // Oynatılıp biten videolar bellekten bırakılır (hepsi birikince sonraki videolar yüklenemiyor / çıkmıyordu); tekrar gerekirse kaynak geri eklenir
 _randomVideoEls.forEach(el => { if (el) { const sc = el.querySelector('source'); if (sc) el.dataset.src = sc.getAttribute('src'); } });
@@ -4415,22 +4419,30 @@ function shuffleArray(arr, rnd) {
  * her seferinde karışık sırada atanır.
  */
 function buildRandomVideoSchedule() {
-    // Toplam 10 video: 9 video karışık sırayla 100, 150, 200 ... 500 skorlarında (her 50 skorda yeni video), ban.mp4 en son 1000'de.
-    // Her video bir oyunda yalnızca 1 kez çıkar, 1000'den sonra video çıkmaz.
-    // Çok oyunculuda sıra oda tohumundan (MP.seed) üretilir: odadaki herkes (oyuncular + izleyiciler) aynı skorda aynı videoyu görür.
-    const banDef = ALL_VIDEO_DEFS.find(d => d.id === BAN_VIDEO_ID);
+    // ban.mp4 yalnızca skor 1000'de çıkar (eskisi gibi); diğer videolar havuzda: ilk video skor 100'de (çok oyunculuda 75'te), sonra her 50 skorda yeni video.
+    // Havuz bitince yeniden karıştırılıp devam eder (art arda aynı video gelmez) → 1000'e kadar video hiç kesilmez.
+    // karpuz yalnızca geç skorlarda (600+) çıkar. Çok oyunculuda sıra oda tohumundan (MP.seed) üretilir: odadaki herkes aynı skorda aynı videoyu görür.
     const _rng = (typeof MP !== 'undefined' && MP.on && typeof MP.seed === 'number') ? _mpRng((MP.seed ^ 0x51ed7) >>> 0) : null;
+    const _rnd = _rng || Math.random;
     const KARPUZ_VIDEO_ID = 'karpuzVideo';
     const karpuzDef = ALL_VIDEO_DEFS.find(d => d.id === KARPUZ_VIDEO_ID);
-    const queue = shuffleArray(ALL_VIDEO_DEFS.filter(d => d.id !== BAN_VIDEO_ID && d.id !== KARPUZ_VIDEO_ID), _rng);
-    // karpuz yalnizca gec skorlarda (600-950) cikar
-    const _lateSlots = [];
+    const banDef = ALL_VIDEO_DEFS.find(d => d.id === BAN_VIDEO_ID);
+    const basePool = ALL_VIDEO_DEFS.filter(d => d.id !== KARPUZ_VIDEO_ID && d.id !== BAN_VIDEO_ID);
     const _mpV = (typeof MP !== 'undefined' && MP.on), _first = _mpV ? 75 : VIDEO_FIRST_SCORE;   // çok oyunculu: videolar 75'ten başlar, her 50 skorda (75,125,175…)
-    for (let s2 = _mpV ? 625 : 600; s2 <= VIDEO_LAST_SCORE - VIDEO_STEP; s2 += VIDEO_STEP) _lateSlots.push(s2);
-    const karpuzScore = _lateSlots[Math.floor((_rng || Math.random)() * _lateSlots.length)];
+    const _lateSlots = [];
+    for (let s2 = _first; s2 <= VIDEO_LAST_SCORE - VIDEO_STEP; s2 += VIDEO_STEP) if (s2 >= 600) _lateSlots.push(s2);
+    const karpuzScore = (karpuzDef && _lateSlots.length) ? _lateSlots[Math.floor(_rnd() * _lateSlots.length)] : -1;
+    let queue = [], lastDef = null;
+    const nextDef = () => {
+        if (!queue.length) {
+            queue = shuffleArray(basePool, _rng);
+            if (queue.length > 1 && queue[0] === lastDef) { const t = queue[0]; queue[0] = queue[1]; queue[1] = t; }
+        }
+        return lastDef = queue.shift();
+    };
     randomVideoSchedule = [];
     for (let sc = _first; sc <= VIDEO_LAST_SCORE; sc += VIDEO_STEP) {
-        const def = (sc === BAN_VIDEO_SCORE) ? banDef : (sc === karpuzScore ? karpuzDef : queue.shift());   // havuz biterse (9 video) araya video girmez, tekrar da etmez
+        const def = (sc === BAN_VIDEO_SCORE) ? banDef : (sc === karpuzScore ? karpuzDef : nextDef());
         if (!def) continue;
         randomVideoSchedule.push({ score: sc, videoDef: def, played: false, warmed: false });
     }
@@ -4501,6 +4513,38 @@ function _setVideoVolumes() {
     });
 }
 let _curVidEntry = null;
+// Oynayan video tamamen bitince ortak temizlik (onended + takılma bekçisi kullanır)
+function _finishRandomVideo(videoEl) {
+    if (!videoEl) return;
+    try { videoEl.pause(); videoEl.currentTime = 0; } catch (e) {}
+    videoEl.style.display = 'none';
+    videoEl.onended = null;
+    _releaseVideo(videoEl);
+    if (activeRandomVideo === videoEl) {
+        activeRandomVideo = null;
+        nightMode = true;
+        jumpSoundAllowed = true; // video bitince zıplama sesi aç
+    }
+}
+// Bir video hâlâ oynuyorsa true: yeni video onu kesmez, bitmesini bekler
+function _randomVideoBusy() {
+    const v = activeRandomVideo;
+    if (!v) return false;
+    if (v.ended || v.error) { _finishRandomVideo(v); return false; }
+    return true;
+}
+// Bekçi: video başladıktan sonra ~15 sn hiç ilerlemezse (takılma / kaçan "ended" olayı) bitmiş sayılır; sonraki videolar sonsuza dek engellenmez
+let _wdLast = -1, _wdN = 0;
+setInterval(() => {
+    const v = activeRandomVideo;
+    if (!v || document.hidden) { _wdLast = -1; _wdN = 0; return; }
+    const t = v.currentTime;
+    if (t > 0.05 && t === _wdLast && !v.ended) {
+        if (v.paused) { try { v.play().catch(() => {}); } catch (e) {} }
+        if (++_wdN >= 15) { _wdN = 0; _finishRandomVideo(v); }
+    } else _wdN = 0;
+    _wdLast = t;
+}, 1000);
 function playScheduledVideo(entry) {
     const videoEl = document.getElementById(entry.videoDef.id);
     if (!videoEl) return;
@@ -4575,16 +4619,7 @@ function playScheduledVideo(entry) {
 
     // loop olmayan videolar bitince gece moduna geç
     if (!entry.videoDef.loop) {
-        videoEl.onended = () => {
-            videoEl.pause();
-            videoEl.currentTime = 0;
-            videoEl.style.display = 'none';
-            videoEl.onended = null;
-            _releaseVideo(videoEl);
-            activeRandomVideo = null;
-            nightMode = true;
-            jumpSoundAllowed = true; // video bitince zıplama sesi aç
-        };
+        videoEl.onended = () => _finishRandomVideo(videoEl);
     }
 }
 
@@ -4605,11 +4640,11 @@ function stopAllRandomVideos() {
 // İZLEYİCİ VİDEO EŞİTLEME: izleyici (ya da ölüp başkasını izleyen oyuncu) takip ettiği oyuncunun gördüğü videoyu görür.
 // Takvim oda tohumundan üretildiği için herkeste aynıdır; hangi videonun ne zaman başladığı takip edilen oyuncunun skorundan bulunur.
 // =============================================
-let _svTarget = null, _svIdx = -1, _svOwn = false, _svBg = false, _svNv = false;
+let _svTarget = null, _svIdx = -1, _svOwn = false, _svBg = false, _svNv = false, _svWait = false;
 function _svStop() {
     try { if (_svOwn) stopAllRandomVideos(); } catch (e) {}
     try { if (_svBg) { bgVideo.pause(); bgVideo.style.display = 'none'; videoMode = false; nightMode = true; jumpSoundAllowed = true; } } catch (e) {}
-    _svOwn = false; _svBg = false; _svTarget = null; _svIdx = -1;
+    _svOwn = false; _svBg = false; _svTarget = null; _svIdx = -1; _svWait = false;
     if (_svNv) { _svNv = false; nextVideoEl.style.display = 'none'; }
 }
 function _svPlay(entry, offSec) {
@@ -4652,8 +4687,12 @@ setInterval(() => {
         for (let i = 0; i < randomVideoSchedule.length; i++) { if (randomVideoSchedule[i].score <= sc) k = i; else break; }
         if (k > _svIdx) {
             const e = randomVideoSchedule[k], elapsed = (sc - e.score) * per, fresh = _svIdx === -1;
-            _svIdx = k;
-            if (elapsed < 90000 || !fresh) _svPlay(e, Math.max(0, elapsed) / 1000);
+            if (!fresh && _randomVideoBusy()) { _svWait = true; }   // önceki video bitmeden yenisi başlamaz
+            else {
+                _svIdx = k;
+                const off = _svWait ? 0 : Math.max(0, elapsed) / 1000; _svWait = false;
+                if (elapsed < 90000 || !fresh) _svPlay(e, off);
+            }
         }
     } catch (e) {}
 }, 100);
@@ -6662,6 +6701,7 @@ function _simStep(dt) {
                 for (let i = 0; i < randomVideoSchedule.length; i++) {
                     const entry = randomVideoSchedule[i];
                     if (!entry.played && score >= entry.score) {
+                        if (_randomVideoBusy()) break;   // önceki video bitmeden yenisi başlamaz; bitince sıradaki oynar
                         entry.played = true;
                         playScheduledVideo(entry);
                         break; // tek seferde en fazla bir video tetikle
@@ -7471,16 +7511,33 @@ function _isPortraitLock() {
     const w = window.innerWidth, hgt = window.innerHeight;
     return hgt > w && (w <= 768 || IS_MOBILE);   // telefon + dikey tutulan tablet
 }
+// Telefon dikeyken "Lütfen cihazınızı yatay tutun" uyarısı: menü / oda ekranlarında tam ekran; tek oyunculu oyun sırasında oyun durur;
+// çok oyunculu oyun sırasında oyun kesilmesin diye engellemeyen küçük üst şerit gösterilir
+function _rotSync() {
+    const lock = _isPortraitLock();
+    const playing = gameState === 'playing';
+    let mpOn = false; try { mpOn = !!MP.on; } catch (e) {}   // MP bu noktada henüz tanımlanmamış olabilir (ilk çağrı)
+    const mpPlay = playing && mpOn;
+    const block = lock && !mpPlay;
+    document.body.classList.toggle('portraitLock', block);
+    rotateMsg.style.display = block ? 'flex' : 'none';
+    if (block && playing && !mpPlay && !_rotPause) { _rotPause = true; }
+    if (_rotPause && !lock) _rotOverlay(true);
+    let bn = document.getElementById('rotBanner');
+    if (lock && mpPlay) {
+        if (!bn) { bn = document.createElement('div'); bn.id = 'rotBanner'; bn.textContent = '📱 Daha rahat oynamak için telefonu yan çevir'; bn.style.cssText = 'position:fixed;left:50%;top:6px;transform:translateX(-50%);z-index:45;padding:6px 12px;border-radius:12px;background:rgba(0,0,0,.7);border:1.5px solid #ffd700;color:#fff;font:800 11px Roboto,system-ui,sans-serif;pointer-events:none;white-space:nowrap'; document.body.appendChild(bn); }
+        bn.style.display = 'block';
+    } else if (bn) bn.style.display = 'none';
+}
 function handleResize() {
     _applyCanvasSize();
     const lock = _isPortraitLock();
     _pvOn = lock;
-    if (_rotPause) _rotResume();
     document.body.classList.toggle('portrait', lock);
-    document.body.classList.remove('portraitLock');
     canvas.style.display = 'block';
-    rotateMsg.style.display = 'none';
+    _rotSync();
 }
+setInterval(() => { try { _rotSync(); } catch (e) {} }, 400);
 let _rzT = 0; window.addEventListener('resize', () => { if (_rzT) return; _rzT = requestAnimationFrame(() => { _rzT = 0; handleResize(); }); });   // sürükleme sırasında kare başına bir kez
 window.addEventListener('orientationchange', () => { handleResize(); setTimeout(handleResize, 250); });
 handleResize();
@@ -10869,16 +10926,21 @@ body:has(#milestoneEventHUD[style*="block"]) #mpEvHud{top:calc(min(170px,24vh) +
         MP._draftRm = { opts: Object.assign({}, OPT_DEF), max: MP.max, players: [{ host: true }], started: false }; MP._draftOn = false;
         try { _mpRoomBgOff(); } catch (e) {}
         _waitUI = false; clearInterval(_pubT);
-        inn.innerHTML = '<div class="mpTop"><div class="mpEmb">🏠</div><h3>ODANI KUR</h3><div class="sub">Odana bir ad ver, sonra kimlerin girebileceğini seç · harita, oyuncu sayısı ve diğer ayarları oda kurulunca seçersin</div></div>'
+        inn.innerHTML = '<div class="mpTop"><div class="mpEmb">🏠</div><h3>ODANI KUR</h3><div class="sub">Odana bir ad ver, kimlerin girebileceğini seç · ODAYI KUR butonuna basınca harita, oyuncu sayısı ve diğer oda ayarlarını seçersin</div></div>'
             + '<div class="mpRnBox"><label>Oda adı <small>en az 1, en çok 30 karakter</small></label><div class="mpRnRow"><input id="mpRoomName" maxlength="30" autocomplete="off" placeholder="Örn: Peepo Clap"><span class="mpRnCnt" id="mpRnCnt">0/30</span></div><div class="mpChips">' + ['Peepo Clap', 'Boru Avcıları', 'Kuşçular Kampı', 'Uçan Dostlar'].map(s => '<button type="button" class="mpChip">' + s + '</button>').join('') + '</div></div>'
-            + '<button type="button" class="mpQB" id="mpDraftSet" style="margin:10px 0"><span class="mpQTx"><b>⚙️ ODA AYARLARI</b><small id="mpDraftSum"></small></span></button>'
             + swHtml('mpPubSw', true) + '<div class="mpPrev"><span class="mpPrevT">ÖNİZLEME</span><div class="mpPrevC"><span class="mpPrevLk" id="mpPvLk">🔓</span><div class="mpPrevI"><b id="mpPvNm">Oda adın burada görünür</b><small>👑 ' + esc(n) + ' · <span id="mpPvVis">Herkese açık</span></small></div></div></div>' + '<div id="mpErr"></div><button class="btn wait" id="mpMk" disabled><span class="pcOK">🏠</span> ODAYI KUR</button><button class="btn sec" id="mpMkBack">← GERİ</button>';
         const inp = $('mpRoomName'), mk = $('mpMk'); let pubSel = true;
         const psw = $('mpPubSw'); psw.onclick = () => { pubSel = !pubSel; swUpd(psw, pubSel); const lk = $('mpPvLk'), vs = $('mpPvVis'); if (lk) { lk.textContent = pubSel ? '🔓' : '🔒'; lk.parentNode.classList.toggle('priv', !pubSel); } if (vs) vs.textContent = pubSel ? 'Herkese açık' : 'Özel oda'; };
         const upd = () => { const c = inp.value.replace(/[<>&]/g, ''); if (c !== inp.value) inp.value = c; $('mpRnCnt').textContent = inp.value.length + '/30'; { const pv = $('mpPvNm'); if (pv) pv.textContent = inp.value.trim() || 'Oda adın burada görünür'; } const ok = inp.value.trim().length >= 1; mk.disabled = !ok; mk.classList.toggle('wait', !ok); err(''); };
-        $('mpDraftSet').onclick = () => { MP._draftOn = true; MP._ui.set = true; const m = _smMake('set', MP._draftRm); _setSync(m, MP._draftRm); };
-        _draftChips();
-        const create = () => { const rn = inp.value.trim().slice(0, 30); if (rn.length < 1) return err('Oda adı en az 1 karakter olmalı.'); MP._pendOpts = MP._draftRm; go('Oda kuruluyor…', n, { name: n, rname: rn, bird: selectedBird, public: pubSel }, 'create', rn); };
+        const doCreate = () => { const rn = inp.value.trim().slice(0, 30); if (rn.length < 1) return err('Oda adı en az 1 karakter olmalı.'); MP._pendOpts = MP._draftRm; go('Oda kuruluyor…', n, { name: n, rname: rn, bird: selectedBird, public: pubSel }, 'create', rn); };
+        const create = () => {   // ODAYI KUR: önce oda ayarları penceresi açılır; oda yalnızca orada onaylanınca kurulur
+            if (inp.value.trim().length < 1) return err('Oda adı en az 1 karakter olmalı.');
+            if (box.querySelector('.mpSM.set')) return;
+            MP._draftOn = true; MP._ui.set = true;
+            const m = _smMake('set', MP._draftRm); _setSync(m, MP._draftRm);
+            m._mkFn = doCreate;
+            const ok = m.querySelector('.mpSOk'); if (ok) ok.textContent = '🏠 ODAYI KUR';
+        };
         inp.oninput = upd; inp.onkeydown = e => { if (e.key === 'Enter') create(); };
         mk.onclick = create; $('mpMkBack').onclick = () => lobby();
         inn.querySelectorAll('.mpChip').forEach(c => c.onclick = () => { inp.value = c.textContent; upd(); inp.focus(); });
@@ -11002,7 +11064,7 @@ body:has(#milestoneEventHUD[style*="block"]) #mpEvHud{top:calc(min(170px,24vh) +
         const h = m.querySelector('.mpChHero');
         if (h && cur) { const rd = RARITY[BIRD_RARITIES[cur.id] || 'common'] || RARITY.common, im = h.querySelector('img'); h.style.setProperty('--c', rd.color); const u = _bsrc(cur.img); if (im.getAttribute('src') !== u) im.src = u; im.style.background = cur.special ? '#000' : ''; h.querySelector('b').textContent = cur.name; const he = h.querySelector('em'); he.textContent = rd.label; he.style.background = rd.bgColor; he.style.color = rd.textColor; }
     }
-    function _smClose(k) { MP._ui[k] = false; if (k === 'set') MP._draftOn = false; const m = box.querySelector('.mpSM.' + k); if (m) { if (m._kd) document.removeEventListener('keydown', m._kd, true); m.remove(); } }
+    function _smClose(k) { MP._ui[k] = false; if (k === 'set' && MP._draftOn && !(box.querySelector('.mpSM.set') || {})._mkDone) { try { _mpRoomBgOff(); } catch (e) {} } if (k === 'set') MP._draftOn = false; const m = box.querySelector('.mpSM.' + k); if (m) { if (m._kd) document.removeEventListener('keydown', m._kd, true); m.remove(); } }
     function _smMake(k, r) {
         const m = document.createElement('div'); m.className = 'mpSM ' + k;
         m.innerHTML = k === 'set' ? _setModalHtml() : _chModalHtml();
@@ -11011,6 +11073,7 @@ body:has(#milestoneEventHUD[style*="block"]) #mpEvHud{top:calc(min(170px,24vh) +
         document.addEventListener('keydown', m._kd, true);
         m.addEventListener('click', e => {
             const t = e.target; e.stopPropagation();
+            if (t.closest('.mpSOk') && m._mkFn) { const f = m._mkFn; m._mkDone = true; _smClose(k); return f(); }   // oda kurulurken: ayarlar onaylanınca oda kurulur
             if (t === m || t.closest('.mpSX') || t.closest('.mpSOk')) return _smClose(k);
             const _dr = !!(k === 'set' && MP._draftOn), rm = _dr ? MP._draftRm : MP.room; if (!rm) return;
             if (k === 'ch') { const fb = t.closest('.mpChF'); if (fb) { MP._chF = fb.dataset.f || ''; _chSync(m); return; } const c = t.closest('.mpChC:not(.lk)'); if (c) { _smClose('ch'); pickBird(+c.dataset.id); } return; }
@@ -11024,7 +11087,7 @@ body:has(#milestoneEventHUD[style*="block"]) #mpEvHud{top:calc(min(170px,24vh) +
             rm.opts = Object.assign({}, OPT_DEF, rm.opts);
             if (kk === 'evt') { const off = Array.isArray(rm.opts.off) ? rm.opts.off : []; rm.opts.off = off.includes(v) ? off.filter(x => x !== v) : off.concat(v); }
             else rm.opts[kk] = (kk === 'ev' || kk === 'boss' || kk === 'video') ? v === 'on' : (kk === 'map' ? (parseInt(v, 10) || 0) : v);
-            if (kk === 'map') _mapPre(rm.opts.map);
+            if (kk === 'map') { _mapPre(rm.opts.map); try { _mpRoomBg(rm); } catch (e) {} }   // seçilen harita arka planda anında görünür (oda kurulurken de)
             _rd();
         });
         return m;
@@ -11449,11 +11512,11 @@ body:has(#milestoneEventHUD[style*="block"]) #mpEvHud{top:calc(min(170px,24vh) +
         const meta = '👥 ' + cnt + '/' + (r.max || MP.max) + (!r.started ? ' · ✅ ' + rdyAll + '/' + cnt + ' hazır' : ' · oyun sürüyor');
         // Başlat butonu (oda sahibi) en üstte, "Hazırım" butonu onun altında
         const canGo = allReady && r.players.length >= 2;   // en az 2 kişi gerekir
-        const goBtn = showRes ? '' : (host && !r.started) ? '<button class="btn' + (!canGo ? ' wait' : '') + '" id="mpGo"' + (!canGo ? ' disabled' : '') + '>' + (r.players.length < 2 ? '👥 EN AZ 2 OYUNCU GEREKLİ' : (!allReady ? '⏳ HERKES HAZIR OLSUN (' + rdyCnt + '/' + others.length + ')' : (MP.res ? '▶ YENİDEN BAŞLAT' : '▶ BAŞLAT'))) + '</button>'
+        const goBtn = showRes ? '' : (host && !r.started) ? '<button class="btn' + (!canGo ? ' wait' : '') + '" id="mpGo"' + (!canGo ? ' disabled' : '') + '>' + (r.players.length < 2 ? '▶ BAŞLAT' : (!allReady ? '⏳ HERKES HAZIR OLSUN (' + rdyCnt + '/' + others.length + ')' : (MP.res ? '▶ YENİDEN BAŞLAT' : '▶ BAŞLAT'))) + '</button>'
             : (!host && !r.started ? '<div class="sub mpRdyNote">' + (meReady ? 'Oda sahibinin başlatması bekleniyor…' : 'Hazır olduğunda oda sahibi başlatabilir') + '</div>' : (r.started ? '<div class="sub mpRdyNote">Oyun sürüyor · tur bitince tekrar hazır olabilirsin</div>' : ''));
         const rdyBtn = (!r.started && !showRes) ? '<button class="mpRdyBtn' + (meReady ? ' on' : '') + '" id="mpRdy" aria-pressed="' + (meReady ? 'true' : 'false') + '"><span class="rdTx"><b>' + (meReady ? 'HAZIRSIN' : 'HAZIRIM') + '</b><small>' + (meReady ? 'Vazgeçmek için tekrar dokun' : 'Hazır olmak için dokun') + '</small></span></button>' : '';
         const visHtml = host ? swHtml('mpVis', !!r.public)
-            : '<div class="mpVisInfo">' + (r.public ? '🔓 Herkese açık oda' : '🔒 Özel oda') + '</div>';
+            : '<div class="mpVisInfo' + (r.public ? ' pub' : '') + '">' + (r.public ? '🔓 Herkese açık oda' : '🔒 Özel oda') + '</div>';
         const oldNote = MP.ver >= 5 ? '' : '<div class="mpOld">⚠️ Sunucu eski sürümde: ortak boss, skor doğrulama, olay sıklığı ve yeni kurallar çalışmaz. Güncel server.js dosyasını yükle.</div>';
         let top, left;
         if (showRes) {
@@ -11467,7 +11530,7 @@ body:has(#milestoneEventHUD[style*="block"]) #mpEvHud{top:calc(min(170px,24vh) +
             left = '<div class="mpCodeBox"><span class="mpCl">ODA KODU:</span><span class="mpCode' + (shown ? ' show' : '') + '">' + esc(r.code) + '</span><button class="btn mpIco" id="mpEye" title="Kodu göster / gizle" aria-label="Kodu göster / gizle">' + (shown ? '🙈' : '👁') + '</button><button class="btn mpIco" id="mpCopy" title="Kodu kopyala">📋</button></div>'
                 + '<button class="mpInvBtn" id="mpInv">🔗 DAVET BAĞLANTISINI PAYLAŞ</button>' + visHtml + oldNote + settingsHtml(r, host) + (!r.started ? '<div id="mpIdSlot"></div>' + charBtnHtml() : '');
         }
-        const right = '<div class="mpPh"><b>' + (showRes ? 'SIRALAMA' : 'OYUNCULAR') + '</b><span>' + meta + '</span></div>' + (showRes ? '' : '<div class="mpBar"><i style="width:' + Math.min(100, cnt * 100 / (r.max || MP.max)) + '%"></i></div>')
+        const right = (!r.started && !showRes && cnt < 2 ? '<div class="mpMinNote">👥 En az 2 oyuncu gerekli</div>' : '') + '<div class="mpPh"><b>' + (showRes ? 'SIRALAMA' : 'OYUNCULAR') + '</b><span>' + meta + '</span></div>' + (showRes ? '' : '<div class="mpBar"><i style="width:' + Math.min(100, cnt * 100 / (r.max || MP.max)) + '%"></i></div>')
             + '<div id="mpList">' + rows.join('') + '</div><div id="mpErr"></div>' + goBtn + rdyBtn
             + (showRes ? '<button class="btn mpNext" id="mpNext">İLERİ ▶</button>' : '')
             + (afterRes ? '<button class="btn sec mpResBack" id="mpResBack">◀ SONUÇLARA DÖN</button>' : '')
@@ -13207,6 +13270,12 @@ body.portrait #activePowerupHUD { top:112px !important; }
   html body #leaderboard{max-width:calc((100vw - 380px) / 2 - 8px)!important;overflow:hidden}
 }
 @media (max-width:350px) and (orientation:portrait){html body #lobbyRewardNote{font-size:8.2px!important;padding:3px 6px!important}}
+/* Aylık ödül kutusu büyütüldü + "en az 2 oyuncu" küçük yazısı */
+@media (min-width:769px){html body #lobbyRewardNote{width:350px!important;font-size:14px!important;line-height:1.45!important;padding:12px 14px!important;border-radius:13px!important}}
+@media (max-width:768px) and (min-width:601px){html body #lobbyRewardNote{width:230px!important;font-size:10px!important;padding:5px 8px!important}}
+@media (max-width:600px) and (orientation:portrait){html body #lobbyRewardNote{font-size:11px!important;padding:5px 9px!important}}
+@media (max-width:900px) and (orientation:landscape){html body #lobbyRewardNote{max-width:calc((100vw - 380px) / 2 - 8px)!important;font-size:9.5px!important}}
+#mpIn .mpMinNote{margin:6px 0 0;text-align:center;font:600 11px Roboto,sans-serif;letter-spacing:.3px;opacity:.7}
 /* MOBILE-END */
 </style>
 <style id="mpPolish2">
@@ -13684,6 +13753,14 @@ html body #mpBox #mpIn:not(#_rf):is(:has(#mpName),:has(.mpRnBox)) .mpSw.on{backg
 html body #mpBox #mpIn:not(#_rf):is(:has(#mpName),:has(.mpRnBox)) .mpSw.on .mpSwIc{background:rgba(94,234,212,.18)!important}
 html body #mpBox #mpIn:not(#_rf):is(:has(#mpName),:has(.mpRnBox)) .mpSw.on .mpSwTg i{background:linear-gradient(135deg,#5eead4,#34d399)!important}
 html body #mpBox #mpIn:not(#_rf):is(:has(#mpName),:has(.mpRnBox)) .mpSw.on .mpSwTx small{color:#c9f5ee!important}
+/* Oda ayarları penceresi: perde hafif, seçilen harita arkada görünsün */
+html body #mpBox .mpSM.set{background:rgba(6,5,22,.38)!important}
+/* Oda ekranındaki "Herkese açık oda" kısmı, oda kurarken çıkan anahtarla aynı renkte */
+html body #mpBox #mpIn:not(#_rf) #mpVis.mpSw.on{background:linear-gradient(135deg,#0f5a57 0%,#14407a 100%)!important;border-color:rgba(94,234,212,.7)!important;box-shadow:0 8px 22px rgba(20,184,166,.22)!important}
+html body #mpBox #mpIn:not(#_rf) #mpVis.mpSw.on .mpSwIc{background:rgba(94,234,212,.18)!important}
+html body #mpBox #mpIn:not(#_rf) #mpVis.mpSw.on .mpSwTg i{background:linear-gradient(135deg,#5eead4,#34d399)!important}
+html body #mpBox #mpIn:not(#_rf) #mpVis.mpSw.on .mpSwTx small{color:#c9f5ee!important}
+html body #mpBox #mpIn:not(#_rf) .mpVisInfo.pub{background:linear-gradient(135deg,#0f5a57 0%,#14407a 100%)!important;border-color:rgba(94,234,212,.7)!important;box-shadow:0 8px 22px rgba(20,184,166,.22)!important}
 </style>
 <style id="stNotes">
 #settingsMenu .st-name>span{display:block;line-height:1.35}
